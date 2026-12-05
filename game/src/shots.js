@@ -38,6 +38,15 @@ function pickTarget(G) {
     return { x: G.station.x, y: G.station.y, station: true, kind: 'station' };
   }
   // Mission: the nearest revealed, unharvested planet; lava first when we can see one.
+  // A shot may pin one planet (the cover stages a ringed gas giant). A
+  // depleted pin still counts: the ship hovers beside its rings.
+  if (G._shotPlanet) {
+    const pinned = G._shotPlanet;
+    if (pinned.revealed) {
+      return { x: pinned.x, y: pinned.y, planet: pinned, kind: 'harvest' };
+    }
+    // Not charted yet: fall through — normal explore/scan logic finds it.
+  }
   // A shot may prefer one type (the cover wants a ringed gas giant).
   let best = null; let bestD = Infinity;
   for (const p of G.world.planets) {
@@ -102,6 +111,72 @@ function simulate(G, seconds, until = null) {
   return until ? until(G) : true;
 }
 
+/** The cover's gas giant: the revealed one with the most other revealed
+ * worlds nearby (so the frame holds more than one planet). Ties go to the
+ * nearest. Unharvested giants first; a depleted one still stages fine —
+ * the ship hovers beside its rings with the HABIS badge. Null when no gas
+ * giant is charted yet. */
+function pickCoverGas(G) {
+  for (const wantFresh of [true, false]) {
+    let best = null; let bestScore = -1; let bestD = Infinity;
+    for (const g of G.world.planets) {
+      if (g.type !== 'gas' || !g.revealed) continue;
+      if (wantFresh && g.depleted) continue;
+      if (!wantFresh && !g.depleted) continue;
+      let neighbours = 0;
+      for (const p of G.world.planets) {
+        if (p === g || !p.revealed) continue;
+        if (Math.abs(p.x - g.x) < 640 && Math.abs(p.y - g.y) < 400) neighbours += 1;
+      }
+      const d = Math.hypot(g.x - G.ship.x, g.y - G.ship.y);
+      if (neighbours > bestScore || (neighbours === bestScore && d < bestD)) {
+        best = g; bestScore = neighbours; bestD = d;
+      }
+    }
+    if (best) return best;
+  }
+  return null;
+}
+
+/** Frame the cover: park the camera midway between the gas giant and its
+ * nearest other revealed world, so both (and the station) share the frame. */
+function frameCoverCamera(G, gas) {
+  let near = null; let nearD = Infinity;
+  for (const p of G.world.planets) {
+    if (p === gas || !p.revealed) continue;
+    const d = Math.hypot(p.x - gas.x, p.y - gas.y);
+    if (d < nearD) { nearD = d; near = p; }
+  }
+  if (!near) return;
+  G.camera.x = (gas.x + near.x) / 2;
+  G.camera.y = (gas.y + near.y) / 2;
+}
+
+/** Nudge the camera (at most 120px per axis) so no on-screen planet's disc
+ * crosses the viewport edge — a half planet at the frame's edge reads as a
+ * mistake in a still. Only for staged shots, never during play. When two
+ * planets pull one axis in opposite directions, that axis is left alone. */
+function clearEdgePlanets(G) {
+  const need = { x: [], y: [] };
+  for (const p of G.world.planets) {
+    const sx = p.x - G.camera.x + CFG.viewWidth / 2;
+    const sy = p.y - G.camera.y + CFG.viewHeight / 2;
+    if (sx < -p.radius || sx > CFG.viewWidth + p.radius || sy < -p.radius || sy > CFG.viewHeight + p.radius) continue;
+    if (sx - p.radius < 8) need.x.push(sx - p.radius - 8);
+    if (sx + p.radius > CFG.viewWidth - 8) need.x.push(sx + p.radius - (CFG.viewWidth - 8));
+    if (sy - p.radius < 8) need.y.push(sy - p.radius - 8);
+    if (sy + p.radius > CFG.viewHeight - 8) need.y.push(sy + p.radius - (CFG.viewHeight - 8));
+  }
+  for (const axis of ['x', 'y']) {
+    const shifts = need[axis];
+    if (shifts.length === 0) continue;
+    const lo = Math.min(...shifts); const hi = Math.max(...shifts);
+    if (lo < 0 && hi > 0) continue; // opposite pulls: leave the axis alone
+    const shift = lo < 0 ? lo : hi;
+    G.camera[axis] += Math.max(-120, Math.min(120, shift));
+  }
+}
+
 /**
  * Set `G` to the named scene and return the screen to draw.
  * Scenes: title (the title screen over the live map), play (mid-game, after a
@@ -122,17 +197,36 @@ export function stageShot(name, G) {
   G.hintTimer = 14;
   if (name === 'play') {
     // Cover: first play normally so the log fills with real discoveries,
-    // then end the flight hovering at a planet, mid-salvage, scan ring settled.
+    // then end the flight hovering at a ringed gas giant, mid-salvage, with
+    // a scan ring settled in the frame.
     simulate(G, 26);
-    simulate(G, 90, (g) => g.harvestTarget && g.harvestTarget.harvest > 0.1 && g.harvestTarget.harvest < 0.8);
-    // Quiet tail: no thrust, no scan — the ring finishes, the ship stays put.
+    // Let any salvage in progress finish, so the log keeps all four entries
+    // before the ship is sent to the staged giant.
+    simulate(G, 10, (g) => !g.harvestTarget);
+    const gas = pickCoverGas(G);
+    if (gas) { G._shotPlanet = gas; G._shotPrefer = 'gas'; }
+    // End the flight hovering at the gas giant: mid-salvage when it is fresh,
+    // or parked beside its rings when it is already depleted.
+    simulate(G, 90, (g) => {
+      const pinned = g._shotPlanet;
+      if (pinned) {
+        return Math.hypot(g.ship.x - pinned.x, g.ship.y - pinned.y) < pinned.radius + 80;
+      }
+      return g.harvestTarget && g.harvestTarget.harvest > 0.1 && g.harvestTarget.harvest < 0.8;
+    });
+    // Quiet tail: no thrust — the ring finishes, the ship stays put. One scan
+    // fires late in the tail so its ring is mid-expansion in the final frame.
     G._noScan = true;
     for (let i = 0; i < 150; i += 1) {
       if (G.screen !== SCREEN_PLAY) break;
-      stepGame(G, { tx: 0, ty: 0 }, STEP);
+      const input = { tx: 0, ty: 0 };
+      if (i === 126) { G.scan.cooldown = 0; input.scan = true; }
+      stepGame(G, input, STEP);
       G.events.length = 0;
     }
     G._noScan = false;
+    if (gas) frameCoverCamera(G, gas);
+    G._shotPlanet = null; G._shotPrefer = null;
     return { screen: SCREEN_PLAY };
   }
   if (name === 'discovery') {
@@ -162,6 +256,7 @@ export function stageShot(name, G) {
     if (G.docked) {
       G.ship.alloy = Math.max(G.ship.alloy, 24); // enough to show a buyable upgrade
       G.upgradeOpen = true;
+      clearEdgePlanets(G); // keep every on-screen planet's disc inside the frame
     }
     return { screen: SCREEN_PLAY };
   }
