@@ -17,7 +17,7 @@ function drawBackground(ctx, G, camX, camY, t) {
     const x = (n.x - camX * 0.85) + CFG.viewWidth / 2;
     const y = (n.y - camY * 0.85) + CFG.viewHeight / 2;
     const g = ctx.createRadialGradient(x, y, 0, x, y, n.r);
-    g.addColorStop(0, `${n.color}40`);
+    g.addColorStop(0, `${n.color}4d`);
     g.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.fillStyle = g;
     ctx.fillRect(x - n.r, y - n.r, n.r * 2, n.r * 2);
@@ -32,7 +32,7 @@ function drawBackground(ctx, G, camX, camY, t) {
     ctx.globalAlpha = s.bright * tw;
     ctx.fillStyle = s.layer === 2 ? '#cfe4ff' : '#ffffff';
     ctx.beginPath();
-    ctx.arc(x, y, s.size, 0, Math.PI * 2);
+    ctx.arc(x, y, s.size * 1.25, 0, Math.PI * 2);
     ctx.fill();
   }
   ctx.globalAlpha = 1;
@@ -83,6 +83,36 @@ function drawStation(ctx, G, t) {
   ctx.restore();
 }
 
+/** Screen-space rectangles the HUD owns: a planet label must never sit on
+ * one of these, or it reads as a smudge on the panel. Coordinates are fixed
+ * screen space, matching log.js (objective, log, resources) and the minimap
+ * and upgrade menu drawn here. */
+function hudRects(G) {
+  const rects = [
+    { x: 14, y: 14, w: 430, h: 58 },     // objective, top-left
+    { x: 1056, y: 14, w: 210, h: 150 },  // minimap, top-right
+    { x: 14, y: 682, w: 300, h: 104 },   // resources, bottom-left
+    { x: 440, y: 768, w: 400, h: 32 },   // bottom-centre hint line
+  ];
+  const rows = Math.min(G.log.length, 7);
+  rects.push({ x: 958, y: 176, w: 308, h: 34 + rows * 21 }); // log, right edge
+  if (G.upgradeOpen && G.docked) rects.push({ x: 380, y: 540, w: 520, h: 150 }); // upgrade menu
+  return rects;
+}
+
+function rectsOverlap(a, b) {
+  return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+}
+
+/** Is this screen-space label rectangle readable where it is: fully inside
+ * the frame and clear of every HUD panel (a small margin covers the shake)? */
+function labelIsClear(G, rect) {
+  if (rect.x < 10 || rect.y < 10 || rect.x + rect.w > CFG.viewWidth - 10
+    || rect.y + rect.h > CFG.viewHeight - 10) return false;
+  return !hudRects(G).some((r) => rectsOverlap(rect,
+    { x: r.x - 6, y: r.y - 6, w: r.w + 12, h: r.h + 12 }));
+}
+
 function drawPlanetLabels(ctx, G, t) {
   ctx.save();
   ctx.textAlign = 'center';
@@ -100,26 +130,45 @@ function drawPlanetLabels(ctx, G, t) {
       ctx.globalAlpha = 1;
       continue;
     }
+    // Where the two label lines land on screen (world -> screen via camera).
+    const sx = p.x - G.camera.x + CFG.viewWidth / 2;
+    const sy = p.y - G.camera.y + CFG.viewHeight / 2;
     ctx.font = 'bold 13px ui-monospace, monospace';
-    ctx.fillStyle = '#eaf3ff';
-    ctx.fillText(p.name, p.x, p.y - p.radius - 22);
+    const nameW = ctx.measureText(p.name).width;
     ctx.font = '11px ui-monospace, monospace';
-    ctx.fillStyle = type.color;
-    ctx.fillText(`${type.label} • ${type.sub}`, p.x, p.y - p.radius - 8);
+    const subW = ctx.measureText(`${type.label} • ${type.sub}`).width;
+    const labelW = Math.max(nameW, subW) + 10;
+    const labelRect = { x: sx - labelW / 2, y: sy - p.radius - 36, w: labelW, h: 32 };
+    // A label clipped at the frame's edge, or sitting on a HUD panel, is
+    // worse than no label: the planet is still there, the name comes back
+    // as the player flies closer.
+    if (labelIsClear(G, labelRect)) {
+      ctx.font = 'bold 13px ui-monospace, monospace';
+      ctx.fillStyle = '#eaf3ff';
+      ctx.fillText(p.name, p.x, p.y - p.radius - 22);
+      ctx.font = '11px ui-monospace, monospace';
+      ctx.fillStyle = type.color;
+      ctx.fillText(`${type.label} • ${type.sub}`, p.x, p.y - p.radius - 8);
+    }
     if (p.anomaly && !p.anomalyTaken) {
       const ax = p.x + Math.cos(p.angle + 1.9) * (p.radius + 70);
       const ay = p.y + Math.sin(p.angle + 1.9) * (p.radius + 70);
-      const pulse = 0.6 + 0.4 * Math.sin(t * 5);
-      ctx.save();
-      ctx.translate(ax, ay);
-      ctx.rotate(Math.PI / 4);
-      ctx.globalAlpha = pulse;
-      ctx.fillStyle = '#ffe27a';
-      ctx.fillRect(-6, -6, 12, 12);
-      ctx.restore();
-      ctx.font = '10px ui-monospace, monospace';
-      ctx.fillStyle = '#ffe27a';
-      ctx.fillText('ANOMALI', ax, ay - 14);
+      const asx = ax - G.camera.x + CFG.viewWidth / 2;
+      const asy = ay - G.camera.y + CFG.viewHeight / 2;
+      const markerRect = { x: asx - 40, y: asy - 28, w: 80, h: 36 };
+      if (labelIsClear(G, markerRect)) {
+        const pulse = 0.6 + 0.4 * Math.sin(t * 5);
+        ctx.save();
+        ctx.translate(ax, ay);
+        ctx.rotate(Math.PI / 4);
+        ctx.globalAlpha = pulse;
+        ctx.fillStyle = '#ffe27a';
+        ctx.fillRect(-6, -6, 12, 12);
+        ctx.restore();
+        ctx.font = '10px ui-monospace, monospace';
+        ctx.fillStyle = '#ffe27a';
+        ctx.fillText('ANOMALI', ax, ay - 14);
+      }
     }
     // A fresh reveal keeps its dashed ring for a while after a scan.
     if (G.scan.active) drawRevealMarker(ctx, p, t);
@@ -230,6 +279,12 @@ function drawTitle(ctx, G, t) {
   ctx.save();
   ctx.fillStyle = 'rgba(3, 5, 12, 0.55)';
   ctx.fillRect(0, 0, CFG.viewWidth, CFG.viewHeight);
+  // A soft panel behind the text block: planets drifting behind the title
+  // used to sit on top of the instruction lines. The map still shows around it.
+  ctx.fillStyle = 'rgba(3, 5, 12, 0.72)';
+  ctx.strokeStyle = 'rgba(127, 180, 255, 0.20)';
+  ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.roundRect(180, 205, 920, 395, 14); ctx.fill(); ctx.stroke();
   ctx.textAlign = 'center';
   ctx.fillStyle = '#ffd98a';
   ctx.font = 'bold 64px ui-monospace, monospace';
